@@ -12,6 +12,8 @@ def gen_password(n=14):
 
 
 ACCOUNTS = [
+    ("user1", "user", "User 1"),
+    ("user2", "user", "User 2"),
     ("gasey", "admin", "Owner"),
     ("admin1", "admin", "Reviewer 1"),
     ("admin2", "admin", "Reviewer 2"),
