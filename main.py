@@ -228,7 +228,8 @@ def get_corrections(bankId: str):
     try:
         cur = dict_cursor(conn)
         cur.execute(
-            "SELECT question_id, corrected_answer_index, corrected_explanation, corrected_note, updated_at "
+            "SELECT question_id, corrected_answer_index, corrected_explanation, corrected_note, "
+            "corrected_stem, corrected_options, updated_at "
             "FROM question_corrections WHERE bank_id = %s",
             (bankId,),
         )
@@ -238,6 +239,8 @@ def get_corrections(bankId: str):
                 "answerIndex": r["corrected_answer_index"],
                 "explanation": r["corrected_explanation"],
                 "note": r["corrected_note"],
+                "stem": r["corrected_stem"],
+                "options": r["corrected_options"],
                 "updatedAt": r["updated_at"].isoformat() if r["updated_at"] else None,
             }
         return out
@@ -480,25 +483,34 @@ class CorrectionIn(BaseModel):
     correctedAnswerIndex: Optional[int] = None
     correctedExplanation: Optional[str] = None
     correctedNote: Optional[str] = None
+    correctedStem: Optional[str] = None
+    correctedOptions: Optional[List[str]] = None
     reportIds: List[int] = []
     adminNote: str = ""
 
 
 @app.post("/api/admin/corrections")
 def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_admin)):
+    import json as _json
     conn = get_conn()
     try:
         cur = conn.cursor()
         cur.execute(
-            "INSERT INTO question_corrections (bank_id, question_id, corrected_answer_index, corrected_explanation, corrected_note, updated_by, updated_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, now()) "
+            "INSERT INTO question_corrections "
+            "(bank_id, question_id, corrected_answer_index, corrected_explanation, corrected_note, "
+            "corrected_stem, corrected_options, updated_by, updated_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now()) "
             "ON CONFLICT (bank_id, question_id) DO UPDATE SET "
             "corrected_answer_index = EXCLUDED.corrected_answer_index, "
             "corrected_explanation = EXCLUDED.corrected_explanation, "
             "corrected_note = EXCLUDED.corrected_note, "
+            "corrected_stem = EXCLUDED.corrected_stem, "
+            "corrected_options = EXCLUDED.corrected_options, "
             "updated_by = EXCLUDED.updated_by, updated_at = now()",
             (body.bankId, body.questionId, body.correctedAnswerIndex, body.correctedExplanation,
-             body.correctedNote, admin["id"]),
+             body.correctedNote, body.correctedStem,
+             _json.dumps(body.correctedOptions) if body.correctedOptions is not None else None,
+             admin["id"]),
         )
         if body.reportIds:
             cur.execute(
