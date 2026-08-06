@@ -2,3 +2,4 @@ venv/
 __pycache__/
 *.pyc
 mpsc_api.env
+mpsc_bank_converted.json
