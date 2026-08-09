@@ -57,7 +57,12 @@ def row_to_question(r):
         "answerIndex": r["answer_index"],
         "explanation": r["explanation"],
         "source": r["source"],
-        "year": r["year"],
+        # 88.5% of questions have a NULL year of their own and rely entirely
+        # on their paper's year — callers that joined papers and selected
+        # COALESCE(p.year, q.year) AS effective_year get that value here;
+        # callers that didn't (the legacy /api/mpsc/bank dump) fall back to
+        # the raw column, unchanged.
+        "year": r.get("effective_year", r["year"]),
         "tags": r["tags"],
         "paperId": r["paper_id"],
         "subparts": r.get("subparts"),
@@ -183,7 +188,12 @@ def list_bank_questions(
         cur.execute(f"SELECT count(*) AS n {_QUESTIONS_FROM} {where}", params)
         total = cur.fetchone()["n"]
         cur.execute(
-            f"SELECT q.* {_QUESTIONS_FROM} {where} ORDER BY {order_col} {dir_sql}, q.id LIMIT %s OFFSET %s",
+            # NULLS LAST regardless of direction — Postgres defaults to NULLS
+            # FIRST on DESC, which would otherwise surface the ~2,324
+            # paper-less/year-less orphan questions ahead of every real,
+            # dated question on the default (year desc) sort.
+            f"SELECT q.*, COALESCE(p.year, q.year) AS effective_year {_QUESTIONS_FROM} {where} "
+            f"ORDER BY {order_col} {dir_sql} NULLS LAST, q.id LIMIT %s OFFSET %s",
             params + [limit_c, offset_c],
         )
         return {"total": total, "questions": [row_to_question(r) for r in cur.fetchall()]}
@@ -253,7 +263,10 @@ def sample_bank_questions(
         clauses, params = _question_filters(examType, post, year, paperId, subject, difficulty, type or ["mcq"], search)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         count_c = max(1, min(count, 100))
-        cur.execute(f"SELECT q.* {_QUESTIONS_FROM} {where} ORDER BY random() LIMIT %s", params + [count_c])
+        cur.execute(
+            f"SELECT q.*, COALESCE(p.year, q.year) AS effective_year {_QUESTIONS_FROM} {where} ORDER BY random() LIMIT %s",
+            params + [count_c],
+        )
         return {"questions": [row_to_question(r) for r in cur.fetchall()]}
     finally:
         conn.close()
@@ -264,7 +277,11 @@ def get_bank_question(questionId: str):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
-        cur.execute("SELECT * FROM questions WHERE id = %s", (questionId,))
+        cur.execute(
+            "SELECT q.*, COALESCE(p.year, q.year) AS effective_year "
+            "FROM questions q LEFT JOIN papers p ON p.id = q.paper_id WHERE q.id = %s",
+            (questionId,),
+        )
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="question not found")
