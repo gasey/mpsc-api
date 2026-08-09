@@ -93,6 +93,186 @@ def get_bank():
         conn.close()
 
 
+@app.get("/api/mpsc/papers")
+def list_bank_papers():
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        cur.execute(
+            "SELECT p.*, COALESCE(qc.n, 0) AS question_count FROM papers p "
+            "LEFT JOIN (SELECT paper_id, count(*) AS n FROM questions WHERE paper_id IS NOT NULL GROUP BY paper_id) qc "
+            "ON qc.paper_id = p.id ORDER BY p.year DESC"
+        )
+        return {"papers": [{**row_to_paper(r), "questionCount": r["question_count"]} for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+# ---- Server-side filtering/pagination for the Question Bank (Phase 4).
+# The full-dump /api/mpsc/bank above is kept working unchanged for whatever
+# still depends on it; everything below is additive.
+
+_QUESTIONS_FROM = "FROM questions q LEFT JOIN papers p ON p.id = q.paper_id"
+
+
+def _question_filters(examType, post, year, paperId, subject, difficulty, qtype, search):
+    """LEFT JOIN (not inner) + COALESCE(p.year, q.year) matter here: ~2,324
+    questions have no paper_id, and must stay visible under a year filter
+    (via their own q.year) while correctly dropping out of any examType/post
+    filter (paper-less rows have no p.exam_type/p.post to match)."""
+    clauses, params = [], []
+    if examType:
+        clauses.append("p.exam_type = ANY(%s)")
+        params.append(examType)
+    if post:
+        clauses.append("p.post = ANY(%s)")
+        params.append(post)
+    if year:
+        clauses.append("COALESCE(p.year, q.year) = ANY(%s)")
+        params.append(year)
+    if paperId:
+        clauses.append("q.paper_id = ANY(%s)")
+        params.append(paperId)
+    if subject:
+        clauses.append("q.subject = ANY(%s)")
+        params.append(subject)
+    if difficulty:
+        clauses.append("q.difficulty = ANY(%s)")
+        params.append(difficulty)
+    if qtype:
+        clauses.append("q.type = ANY(%s)")
+        params.append(qtype)
+    if search:
+        clauses.append("q.search @@ plainto_tsquery('english', %s)")
+        params.append(search)
+    return clauses, params
+
+
+_SORT_MAP = {
+    "year": "COALESCE(p.year, q.year)",
+    "difficulty": "CASE q.difficulty WHEN 'easy' THEN 0 WHEN 'medium' THEN 1 WHEN 'hard' THEN 2 ELSE 3 END",
+    "question": "q.question",
+    "id": "q.id",
+}
+
+
+@app.get("/api/mpsc/questions")
+def list_bank_questions(
+    examType: Optional[List[str]] = Query(None),
+    post: Optional[List[str]] = Query(None),
+    year: Optional[List[int]] = Query(None),
+    paperId: Optional[List[str]] = Query(None),
+    subject: Optional[List[str]] = Query(None),
+    difficulty: Optional[List[str]] = Query(None),
+    type: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+    sortBy: str = "year",
+    sortDir: str = "desc",
+    limit: int = 25,
+    offset: int = 0,
+):
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        clauses, params = _question_filters(examType, post, year, paperId, subject, difficulty, type, search)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_col = _SORT_MAP.get(sortBy, _SORT_MAP["year"])
+        dir_sql = "ASC" if sortDir == "asc" else "DESC"
+        limit_c = max(1, min(limit, 100))
+        offset_c = max(0, offset)
+        cur.execute(f"SELECT count(*) AS n {_QUESTIONS_FROM} {where}", params)
+        total = cur.fetchone()["n"]
+        cur.execute(
+            f"SELECT q.* {_QUESTIONS_FROM} {where} ORDER BY {order_col} {dir_sql}, q.id LIMIT %s OFFSET %s",
+            params + [limit_c, offset_c],
+        )
+        return {"total": total, "questions": [row_to_question(r) for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+_FACET_DIMENSIONS = {
+    "examType": "p.exam_type",
+    "post": "p.post",
+    "year": "COALESCE(p.year, q.year)",
+    "paperId": "q.paper_id",
+    "subject": "q.subject",
+    "difficulty": "q.difficulty",
+    "type": "q.type",
+}
+
+
+@app.get("/api/mpsc/questions/facets")
+def bank_question_facets(
+    examType: Optional[List[str]] = Query(None),
+    post: Optional[List[str]] = Query(None),
+    year: Optional[List[int]] = Query(None),
+    paperId: Optional[List[str]] = Query(None),
+    subject: Optional[List[str]] = Query(None),
+    difficulty: Optional[List[str]] = Query(None),
+    type: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+):
+    active = {
+        "examType": examType, "post": post, "year": year, "paperId": paperId,
+        "subject": subject, "difficulty": difficulty, "type": type,
+    }
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        out = {}
+        for dim, expr in _FACET_DIMENSIONS.items():
+            others = {k: v for k, v in active.items() if k != dim}
+            clauses, params = _question_filters(
+                others.get("examType"), others.get("post"), others.get("year"), others.get("paperId"),
+                others.get("subject"), others.get("difficulty"), others.get("type"), search,
+            )
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            cur.execute(f"SELECT {expr} AS v, count(*) AS n {_QUESTIONS_FROM} {where} GROUP BY {expr}", params)
+            out[dim] = {str(r["v"]): r["n"] for r in cur.fetchall() if r["v"] is not None}
+        return out
+    finally:
+        conn.close()
+
+
+@app.get("/api/mpsc/questions/sample")
+def sample_bank_questions(
+    examType: Optional[List[str]] = Query(None),
+    post: Optional[List[str]] = Query(None),
+    year: Optional[List[int]] = Query(None),
+    paperId: Optional[List[str]] = Query(None),
+    subject: Optional[List[str]] = Query(None),
+    difficulty: Optional[List[str]] = Query(None),
+    type: Optional[List[str]] = Query(None),
+    search: Optional[str] = None,
+    count: int = 25,
+):
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        clauses, params = _question_filters(examType, post, year, paperId, subject, difficulty, type or ["mcq"], search)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        count_c = max(1, min(count, 100))
+        cur.execute(f"SELECT q.* {_QUESTIONS_FROM} {where} ORDER BY random() LIMIT %s", params + [count_c])
+        return {"questions": [row_to_question(r) for r in cur.fetchall()]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/mpsc/questions/{questionId}")
+def get_bank_question(questionId: str):
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        cur.execute("SELECT * FROM questions WHERE id = %s", (questionId,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="question not found")
+        return row_to_question(row)
+    finally:
+        conn.close()
+
+
 @app.post("/api/mpsc/report")
 def submit_legacy_report(report: LegacyReportIn):
     conn = get_conn()
