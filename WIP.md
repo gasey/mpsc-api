@@ -6,6 +6,43 @@ state and *next* steps are always visible without reading full history.
 
 ---
 
+## Status as of 2026-08-09
+
+**Done — Jabreeze redesign Phase 3 (RBAC extension):**
+- Replaced the binary `user`/`admin` role with 6 rank-additive roles:
+  `learner < moderator < reviewer < editor < admin < owner` (`auth.py`:
+  `RANK`/`CAPS`/`has_cap`/`require_cap`/`capabilities_for`). `require_admin`
+  kept as a thin alias (rank >= admin) so nothing outside this repo broke.
+- `migrate_v3.sql` applied directly (had to run via `sudo -u postgres
+  psql`, not the app's own DB role — `users`/`question_audit_log` are
+  owned by `postgres`, not the app role in `mpsc_api.env`). Old
+  `role='user'` rows (user1, user2) → `learner`. `gasey` → `owner`
+  (the only account with `user.role.assign`); admin1/2/3 stay `admin`
+  (lose nothing except assigning others' roles).
+- Every `main.py` endpoint that used `require_admin` now uses the
+  matching `require_cap(...)` per-endpoint; comment edit/delete/pin
+  and report bulk-accept/reject now branch on `has_cap` inline where
+  the needed cap depends on the action, not just the route.
+- New `POST /api/admin/users/{id}/role` (owner-only, audit-logged as
+  `role_assigned` — added to `question_audit_log`'s action CHECK).
+  `/api/auth/me` now also returns `capabilities: string[]`.
+- Verified live against the running service (minted real JWTs via
+  `auth.create_token()` server-side rather than resetting any seeded
+  account's password): capabilities correct for owner/admin/learner,
+  role-assign 403s for admin1 and 200s for gasey, learner-tier caps
+  (comment.create etc.) work for user1, `correction.write`-gated route
+  403s for a learner. Committed as `ee9b3d3`.
+- **Frontend unchanged on purpose** — `AdminNavMenu`'s `role !== 'admin'`
+  gate in the india-study-map repo was deliberately left as-is; wiring
+  it to read `capabilities[]` is a separate future pass, not bundled
+  with this one.
+
+**Known gap not touched by this phase (still open):** `/api/mpsc/bank`
+still has zero server-side filtering/pagination (~41MB single dump) —
+see item 4 below. RBAC and that gap are unrelated; don't conflate them.
+
+---
+
 ## Status as of 2026-08-06
 
 **Done:**
