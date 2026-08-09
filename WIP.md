@@ -6,6 +6,51 @@ state and *next* steps are always visible without reading full history.
 
 ---
 
+## Status as of 2026-08-09 (later same day) — Question Bank server-side filtering
+
+**Done — Jabreeze Phase 4, backend slice (india-study-map's biggest bank
+only, MPSC Old Questions):** the frontend used to fetch this whole bank
+(76,093 questions, ~41MB) in one shot via `/api/mpsc/bank` and filter/sort/
+paginate entirely client-side — already caused a tab-freeze once on a
+sibling backend's identical full-dump approach. Added, all additive,
+`/api/mpsc/bank` untouched:
+- `GET /api/mpsc/papers` — all 1,750 papers + a computed `questionCount`,
+  no question bodies attached (488KB, not worth paginating).
+- `GET /api/mpsc/questions?examType=&post=&year=&paperId=&subject=&difficulty=&type=&search=&sortBy=&sortDir=&limit=&offset=`
+  — filtered/paginated list, `{total, questions}`. Shared `_question_filters()`
+  helper used by this + facets + sample, so the numbers can't silently drift
+  apart between them. `COALESCE(p.year, q.year)` + `LEFT JOIN papers`
+  deliberately keeps the ~2,324 paper-less orphan questions visible under a
+  year filter while correctly dropping them from an examType/post filter.
+- `GET /api/mpsc/questions/facets` — per-dimension counts (7 dimensions),
+  each excluding its own active filter (standard faceted-search pattern) —
+  verified live: filtering to `subject=history` then asking for the `year`
+  facet returns exactly the 5 years history spans, summing to history's own
+  152-question total.
+- `GET /api/mpsc/questions/sample?...&count=` — `ORDER BY random() LIMIT n`
+  on the filtered set, replaces the old "shuffle the entire in-memory array"
+  practice-pool pattern; defaults `type` to `mcq` matching prior behavior.
+- `GET /api/mpsc/questions/{id}` — single lookup (registered *after*
+  `facets`/`sample` in the route table so FastAPI doesn't match those as an
+  id first).
+- `migrate_v4.sql`: added `year`/`difficulty` indexes (subject/topic and
+  full-text search already had them from earlier work). No `type` index —
+  verified live, 100% of rows are currently `mcq`, zero selectivity until
+  the pending Direct/LDE/Descriptive batches (see Future plan below) land
+  real `descriptive` rows.
+- Verified live via curl: all 5 endpoints, paper/question counts match
+  (1750 papers, 76093 questions), AND-combination across filters is
+  correct, facet self-exclusion is correct, `/api/mpsc/bank` still 200s
+  unchanged. Committed `60fb0bd`.
+
+**Not done yet, same phase:** the `india-study-map` frontend still calls
+the old full-dump `/api/mpsc/bank` — wiring `useMpscData.ts`/`MpscPage.tsx`/
+a new `FilterRail.tsx` to these new endpoints (URL-serialized filter state,
+real pagination in the Browse tab, sampling in Practice) is the next slice,
+tracked in that repo, not here.
+
+---
+
 ## Status as of 2026-08-09
 
 **Done — Jabreeze redesign Phase 3 (RBAC extension):**
