@@ -58,7 +58,45 @@ def get_current_user(authorization: str = Header(None)) -> dict:
         conn.close()
 
 
+# Rank-additive role model: every role can do everything a lower rank
+# can. 'guest' (unauthenticated) is rank 0 and computed only — never a
+# stored role, since signup stays invite-only (admin/owner seeds
+# accounts directly, no public register endpoint).
+RANK = {"learner": 1, "moderator": 2, "reviewer": 3, "editor": 4, "admin": 5, "owner": 6}
+
+CAPS = {
+    "question.read": 0,
+    "attempt.write": 1, "comment.create": 1, "comment.edit_own": 1,
+    "comment.delete_own": 1, "report.create": 1, "note.write": 1,
+    "report.reject": 2, "comment.moderate": 2,
+    "report.accept": 3, "verification.review": 3,
+    "correction.write": 4, "static_set.write": 4, "import.run": 4,
+    "flag.write": 5, "admin.stats": 5, "audit.read": 5, "user.read": 5,
+    "user.role.assign": 6,
+}
+
+
+def rank_of(role: str) -> int:
+    return RANK.get(role, 0)
+
+
+def has_cap(role: str, cap: str) -> bool:
+    return rank_of(role) >= CAPS[cap]
+
+
+def capabilities_for(role: str) -> list:
+    return sorted(c for c, r in CAPS.items() if rank_of(role) >= r)
+
+
+def require_cap(cap: str):
+    def _dep(user: dict = Depends(get_current_user)) -> dict:
+        if not has_cap(user["role"], cap):
+            raise HTTPException(status_code=403, detail=f"missing capability: {cap}")
+        return user
+    return _dep
+
+
 def require_admin(user: dict = Depends(get_current_user)) -> dict:
-    if user["role"] != "admin":
+    if rank_of(user["role"]) < RANK["admin"]:
         raise HTTPException(status_code=403, detail="Admin access required")
     return user

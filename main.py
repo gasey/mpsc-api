@@ -11,7 +11,9 @@ from auth import (
     verify_password,
     create_token,
     get_current_user,
-    require_admin,
+    require_cap,
+    has_cap,
+    capabilities_for,
 )
 
 app = FastAPI(title="MPSC Study API")
@@ -150,7 +152,7 @@ def login(body: LoginIn):
 
 @app.get("/api/auth/me")
 def me(user: dict = Depends(get_current_user)):
-    return user_public(user)
+    return {**user_public(user), "capabilities": capabilities_for(user["role"])}
 
 
 # ============================================================
@@ -192,7 +194,7 @@ def report_public(r: dict) -> dict:
 
 
 @app.post("/api/questions/report")
-def submit_report(body: ReportIn, user: dict = Depends(get_current_user)):
+def submit_report(body: ReportIn, user: dict = Depends(require_cap("report.create"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -308,7 +310,7 @@ def list_comments(bankId: str, questionId: str):
 
 
 @app.post("/api/questions/comments")
-def add_comment(body: CommentIn, user: dict = Depends(get_current_user)):
+def add_comment(body: CommentIn, user: dict = Depends(require_cap("comment.create"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -335,7 +337,7 @@ def edit_comment(comment_id: int, body: CommentPatchIn, user: dict = Depends(get
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Comment not found")
-        if row["user_id"] != user["id"] and user["role"] != "admin":
+        if row["user_id"] != user["id"] and not has_cap(user["role"], "comment.moderate"):
             raise HTTPException(status_code=403, detail="Not your comment")
         cur2 = conn.cursor()
         cur2.execute("UPDATE question_comments SET body = %s, updated_at = now() WHERE id = %s", (body.body, comment_id))
@@ -355,16 +357,16 @@ def delete_comment(comment_id: int, user: dict = Depends(get_current_user)):
         if not row:
             raise HTTPException(status_code=404, detail="Comment not found")
         is_owner = row["user_id"] == user["id"]
-        is_admin = user["role"] == "admin"
-        if not is_owner and not is_admin:
+        is_moderator = has_cap(user["role"], "comment.moderate")
+        if not is_owner and not is_moderator:
             raise HTTPException(status_code=403, detail="Not your comment")
         cur2 = conn.cursor()
         cur2.execute("UPDATE question_comments SET deleted_at = now() WHERE id = %s", (comment_id,))
-        if is_admin and not is_owner:
+        if is_moderator and not is_owner:
             cur2.execute(
                 "INSERT INTO question_audit_log (bank_id, question_id, action, actor_id, before, note) "
                 "VALUES (%s, %s, 'comment_deleted', %s, %s, %s)",
-                (row["bank_id"], row["question_id"], user["id"], _json.dumps({"body": row["body"]}), "Deleted by admin"),
+                (row["bank_id"], row["question_id"], user["id"], _json.dumps({"body": row["body"]}), "Deleted via moderation"),
             )
         conn.commit()
         return {"status": "ok"}
@@ -373,7 +375,7 @@ def delete_comment(comment_id: int, user: dict = Depends(get_current_user)):
 
 
 @app.post("/api/questions/comments/{comment_id}/pin")
-def pin_comment(comment_id: int, admin: dict = Depends(require_admin)):
+def pin_comment(comment_id: int, actor: dict = Depends(require_cap("comment.moderate"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -387,7 +389,7 @@ def pin_comment(comment_id: int, admin: dict = Depends(require_admin)):
         cur2.execute(
             "INSERT INTO question_audit_log (bank_id, question_id, action, actor_id, before, after) "
             "VALUES (%s, %s, 'comment_pinned', %s, %s, %s)",
-            (row["bank_id"], row["question_id"], admin["id"],
+            (row["bank_id"], row["question_id"], actor["id"],
              _json.dumps({"isPinned": row["is_pinned"]}), _json.dumps({"isPinned": new_pinned})),
         )
         conn.commit()
@@ -424,7 +426,7 @@ def get_note(bankId: str, questionId: str, user: dict = Depends(get_current_user
 
 
 @app.put("/api/questions/notes")
-def upsert_note(body: NoteIn, user: dict = Depends(get_current_user)):
+def upsert_note(body: NoteIn, user: dict = Depends(require_cap("note.write"))):
     conn = get_conn()
     try:
         cur = conn.cursor()
@@ -455,7 +457,7 @@ class MockAttemptIn(BaseModel):
 
 
 @app.post("/api/progress/mock-attempt")
-def record_attempt(body: MockAttemptIn, user: dict = Depends(get_current_user)):
+def record_attempt(body: MockAttemptIn, user: dict = Depends(require_cap("attempt.write"))):
     conn = get_conn()
     try:
         cur = conn.cursor()
@@ -524,7 +526,7 @@ def admin_list_reports(
     sort: str = "newest",
     limit: int = 100,
     offset: int = 0,
-    admin: dict = Depends(require_admin),
+    actor: dict = Depends(require_cap("report.reject")),
 ):
     conn = get_conn()
     try:
@@ -582,9 +584,12 @@ class BulkStatusIn(BaseModel):
 
 
 @app.post("/api/admin/reports/bulk-status")
-def admin_bulk_status(body: BulkStatusIn, admin: dict = Depends(require_admin)):
+def admin_bulk_status(body: BulkStatusIn, actor: dict = Depends(get_current_user)):
     if body.status not in ("accepted", "rejected"):
         raise HTTPException(status_code=400, detail="status must be 'accepted' or 'rejected'")
+    needed_cap = "report.accept" if body.status == "accepted" else "report.reject"
+    if not has_cap(actor["role"], needed_cap):
+        raise HTTPException(status_code=403, detail=f"missing capability: {needed_cap}")
     if not body.ids:
         return {"updated": 0}
     conn = get_conn()
@@ -600,14 +605,14 @@ def admin_bulk_status(body: BulkStatusIn, admin: dict = Depends(require_admin)):
         cur2.execute(
             "UPDATE question_reports SET status = %s, admin_note = %s, reviewed_by = %s, reviewed_at = now() "
             "WHERE id = ANY(%s)",
-            (body.status, body.adminNote, admin["id"], body.ids),
+            (body.status, body.adminNote, actor["id"], body.ids),
         )
         updated = cur2.rowcount
         for rid, before in before_rows.items():
             cur2.execute(
                 "INSERT INTO question_audit_log (bank_id, question_id, subpart_label, action, actor_id, before, after, note) "
                 "VALUES (%s, %s, %s, 'report_status', %s, %s, %s, %s)",
-                (before["bank_id"], before["question_id"], before["subpart_label"], admin["id"],
+                (before["bank_id"], before["question_id"], before["subpart_label"], actor["id"],
                  _json.dumps({"status": before["status"]}),
                  _json.dumps({"status": body.status, "reportId": rid}), body.adminNote or None),
             )
@@ -635,7 +640,7 @@ class CorrectionIn(BaseModel):
 
 
 @app.post("/api/admin/corrections")
-def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_admin)):
+def admin_upsert_correction(body: CorrectionIn, actor: dict = Depends(require_cap("correction.write"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -666,7 +671,7 @@ def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_ad
              body.correctedNote, body.correctedStem,
              _json.dumps(body.correctedOptions) if body.correctedOptions is not None else None,
              _json.dumps(body.correctedSubparts) if body.correctedSubparts is not None else None,
-             admin["id"]),
+             actor["id"]),
         )
 
         after = {
@@ -680,7 +685,7 @@ def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_ad
         cur2.execute(
             "INSERT INTO question_audit_log (bank_id, question_id, subpart_label, action, actor_id, before, after, note) "
             "VALUES (%s, %s, %s, 'correction', %s, %s, %s, %s)",
-            (body.bankId, body.questionId, body.subpartLabel, admin["id"],
+            (body.bankId, body.questionId, body.subpartLabel, actor["id"],
              _json.dumps(before) if before is not None else None, _json.dumps(after), body.adminNote or None),
         )
 
@@ -693,13 +698,13 @@ def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_ad
             cur2.execute(
                 "UPDATE question_reports SET status = 'accepted', admin_note = %s, reviewed_by = %s, reviewed_at = now() "
                 "WHERE id = ANY(%s)",
-                (body.adminNote, admin["id"], body.reportIds),
+                (body.adminNote, actor["id"], body.reportIds),
             )
             for rid, rbefore in report_before.items():
                 cur2.execute(
                     "INSERT INTO question_audit_log (bank_id, question_id, subpart_label, action, actor_id, before, after, note) "
                     "VALUES (%s, %s, %s, 'report_status', %s, %s, %s, %s)",
-                    (rbefore["bank_id"], rbefore["question_id"], rbefore["subpart_label"], admin["id"],
+                    (rbefore["bank_id"], rbefore["question_id"], rbefore["subpart_label"], actor["id"],
                      _json.dumps({"status": rbefore["status"]}),
                      _json.dumps({"status": "accepted", "reportId": rid}), body.adminNote or None),
                 )
@@ -710,7 +715,7 @@ def admin_upsert_correction(body: CorrectionIn, admin: dict = Depends(require_ad
 
 
 @app.get("/api/admin/users")
-def admin_list_users(admin: dict = Depends(require_admin)):
+def admin_list_users(actor: dict = Depends(require_cap("user.read"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -744,7 +749,7 @@ def admin_audit_log(
     toDate: Optional[str] = None,
     limit: int = 100,
     offset: int = 0,
-    admin: dict = Depends(require_admin),
+    actor: dict = Depends(require_cap("audit.read")),
 ):
     conn = get_conn()
     try:
@@ -813,7 +818,7 @@ def admin_list_comments(
     pinned: Optional[bool] = None,
     limit: int = 100,
     offset: int = 0,
-    admin: dict = Depends(require_admin),
+    actor: dict = Depends(require_cap("comment.moderate")),
 ):
     conn = get_conn()
     try:
@@ -859,7 +864,7 @@ def admin_list_comments(
 # ============================================================
 
 @app.get("/api/admin/stats")
-def admin_stats(admin: dict = Depends(require_admin)):
+def admin_stats(actor: dict = Depends(require_cap("admin.stats"))):
     conn = get_conn()
     try:
         cur = dict_cursor(conn)
@@ -907,5 +912,44 @@ def admin_stats(admin: dict = Depends(require_admin)):
             ],
             "recentActivity": recent_activity,
         }
+    finally:
+        conn.close()
+
+
+# ============================================================
+# Admin — role assignment. Owner-only: the one capability that isn't
+# rank-additive from admin, since it lets the caller change who else
+# holds which rank.
+# ============================================================
+
+VALID_ROLES = ("learner", "moderator", "reviewer", "editor", "admin", "owner")
+
+
+class RoleAssignIn(BaseModel):
+    role: str
+
+
+@app.post("/api/admin/users/{user_id}/role")
+def admin_assign_role(user_id: int, body: RoleAssignIn, actor: dict = Depends(require_cap("user.role.assign"))):
+    if body.role not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail=f"role must be one of {VALID_ROLES}")
+    conn = get_conn()
+    try:
+        cur = dict_cursor(conn)
+        cur.execute("SELECT id, username, role FROM users WHERE id = %s", (user_id,))
+        target = cur.fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found")
+        cur2 = conn.cursor()
+        cur2.execute("UPDATE users SET role = %s WHERE id = %s", (body.role, user_id))
+        cur2.execute(
+            "INSERT INTO question_audit_log (bank_id, question_id, action, actor_id, before, after, note) "
+            "VALUES (%s, %s, 'role_assigned', %s, %s, %s, %s)",
+            ("_admin", f"user:{target['username']}", actor["id"],
+             _json.dumps({"role": target["role"]}), _json.dumps({"role": body.role}),
+             f"{actor['username']} set {target['username']}'s role to {body.role}"),
+        )
+        conn.commit()
+        return {"status": "ok", "userId": user_id, "role": body.role}
     finally:
         conn.close()
