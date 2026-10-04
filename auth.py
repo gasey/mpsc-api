@@ -70,8 +70,9 @@ CAPS = {
     "comment.delete_own": 1, "report.create": 1, "note.write": 1,
     "report.reject": 2, "comment.moderate": 2,
     "report.accept": 3, "verification.review": 3,
-    "correction.write": 4, "static_set.write": 4, "import.run": 4,
-    "flag.write": 5, "admin.stats": 5, "audit.read": 5, "user.read": 5,
+    "correction.write": 4, "static_set.write": 4, "import.run": 4, "test.publish": 4, "paper.edit": 4,
+    "audit.read_question": 4,
+    "flag.write": 5, "admin.stats": 5, "audit.read": 5, "user.read": 5, "user.reset_password": 5,
     "user.role.assign": 6,
 }
 
