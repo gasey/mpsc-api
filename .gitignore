@@ -32,3 +32,8 @@ db.sqlite3
 # OS
 .DS_Store
 Thumbs.db
+
+# Server-local files (from the shiksha-dev copy)
+mpsc_api.env
+/mpsc_bank_converted.json
+backups/
